@@ -19,7 +19,7 @@ import java.io.Closeable
 
 enum class LlvmOptimizationLevel(val value: Int) {
     NONE(0),
-    DEFAULT(1),
+    DEFAULT(0),
     AGGRESSIVE(3)
 }
 
@@ -173,7 +173,7 @@ internal fun createLTOFinalPipelineConfig(
     val codegenOptimizationLevel: LLVMCodeGenOptLevel = when {
         context.shouldOptimize() -> LLVMCodeGenOptLevel.LLVMCodeGenLevelAggressive
         context.shouldContainDebugInfo() -> LLVMCodeGenOptLevel.LLVMCodeGenLevelNone
-        else -> LLVMCodeGenOptLevel.LLVMCodeGenLevelDefault
+        else -> LLVMCodeGenOptLevel.LLVMCodeGenLevelNone
     }
     val relocMode: LLVMRelocMode = configurables.currentRelocationMode(context).translateToLlvmRelocMode()
     val codeModel: LLVMCodeModel = LLVMCodeModel.LLVMCodeModelDefault

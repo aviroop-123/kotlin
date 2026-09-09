@@ -74,7 +74,9 @@ internal fun <T> PhaseEngine<NativeBackendPhaseContext>.linkKlibs(
         val additionalOutput = produceAdditionalOutput(psiToIrEngine)
         val linkKlibsInput = LinkKlibsInput(frontendOutput.moduleDescriptor)
         val output = psiToIrEngine.runAndMeasurePhase(LinkKlibsPhase, linkKlibsInput)
-        psiToIrEngine.runSpecialBackendChecks(output.irModule, output.irBuiltIns, output.symbols)
+        if (config.produce != CompilerOutputKind.HEADER_CACHE) {
+            psiToIrEngine.runSpecialBackendChecks(output.irModule, output.irBuiltIns, output.symbols)
+        }
         output to additionalOutput
     }
     return linkKlibsOutput to additionalOutput
@@ -225,8 +227,12 @@ internal fun <C : NativeBackendPhaseContext> PhaseEngine<C>.runBackend(backendCo
         }
 
         val fragmentsList = backendEngine.splitIntoFragments(irModule, performanceManager).toList()
-        val generationStates = performanceManager.tryMeasurePhaseTime(PhaseType.IrLowering) {
-            fragmentsList.runAllLowerings()
+        val generationStates = if (context.config.produce == CompilerOutputKind.HEADER_CACHE) {
+            fragmentsList.map { fragment -> createGenerationState(fragment) }
+        } else {
+            performanceManager.tryMeasurePhaseTime(PhaseType.IrLowering) {
+                fragmentsList.runAllLowerings()
+            }
         }
 
         val threadsCount = context.config.threadsCount

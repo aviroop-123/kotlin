@@ -277,7 +277,7 @@ class CachedLibraries(
 
     val hasStaticCaches = allCaches.values.any {
         when (it.kind) {
-            Kind.STATIC -> true
+            Kind.STATIC, Kind.HEADER -> true
             else -> false
         }
     }

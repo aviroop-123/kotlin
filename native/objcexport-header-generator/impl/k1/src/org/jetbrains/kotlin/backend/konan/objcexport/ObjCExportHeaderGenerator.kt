@@ -5,15 +5,23 @@
 
 package org.jetbrains.kotlin.backend.konan.objcexport
 
+import org.jetbrains.kotlin.K1Deprecation
 import org.jetbrains.kotlin.backend.common.serialization.findSourceFile
 import org.jetbrains.kotlin.backend.konan.InternalKotlinNativeApi
 import org.jetbrains.kotlin.backend.konan.descriptors.getPackageFragments
 import org.jetbrains.kotlin.backend.konan.descriptors.isInterface
+import org.jetbrains.kotlin.builtins.KotlinBuiltIns
 import org.jetbrains.kotlin.descriptors.CallableMemberDescriptor
 import org.jetbrains.kotlin.descriptors.ClassDescriptor
 import org.jetbrains.kotlin.descriptors.ModuleDescriptor
 import org.jetbrains.kotlin.descriptors.SourceFile
+import org.jetbrains.kotlin.descriptors.konan.isNativeStdlib
 import org.jetbrains.kotlin.resolve.scopes.MemberScope
+import org.jetbrains.kotlin.resolve.scopes.DescriptorKindFilter
+import org.jetbrains.kotlin.resolve.descriptorUtil.*
+import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.backend.konan.serialization.isFromCInteropLibrary
 
 abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
     val moduleDescriptors: List<ModuleDescriptor>,
@@ -22,18 +30,43 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
     val objcGenerics: Boolean,
     val objcExportBlockExplicitParameterNames: Boolean,
     problemCollector: ObjCExportProblemCollector,
+    val objcExportOmitExtraClasses: Boolean = false,
 ) {
+    private val moduleNames = moduleDescriptors.map { it.name }.toSet()
     private val stubs = mutableListOf<ObjCExportStub>()
 
     private val classForwardDeclarations = linkedSetOf<ObjCClassForwardDeclaration>()
     private val protocolForwardDeclarations = linkedSetOf<String>()
     private val extraClassesToTranslate = mutableSetOf<ClassDescriptor>()
+    private val approvedExtraClassesToTranslate = mutableSetOf<ClassDescriptor>()
+    private val requiredSuperClasses = mutableSetOf<FqName>()
+    private val processedExtraClasses = mutableSetOf<ClassDescriptor>()
+
+    private val superClassCache = mutableMapOf<ClassDescriptor, ClassDescriptor?>()
+
+    private fun ClassDescriptor.getCachedSuperClassNotAny(): ClassDescriptor? {
+        return if (superClassCache.containsKey(this)) {
+            superClassCache[this]
+        } else {
+            val res = getSuperClassNotAny()
+            superClassCache[this] = res
+            res
+        }
+    }
+
+    private val shouldTranslateExtraClassStaticCache = mutableMapOf<ClassDescriptor, Boolean>()
+    private var isTranslatingPackageFragments = false
+    private var currentlyTranslatingClass: ClassDescriptor? = null
 
     private val translator =
         ObjCExportTranslatorImpl(this, mapper, namer, problemCollector, objcGenerics, objcExportBlockExplicitParameterNames)
 
     private val generatedClasses = mutableSetOf<ClassDescriptor>()
+    private val generatedClassFqNames = mutableSetOf<FqName>()
     private val extensions = mutableMapOf<ClassDescriptor, MutableList<CallableMemberDescriptor>>()
+    private val extensionClassFqNames by lazy {
+        extensions.keys.mapNotNull { it.fqNameOrNull() }.toSet()
+    }
     private val topLevel = mutableMapOf<SourceFile, MutableList<CallableMemberDescriptor>>()
 
     open val shouldExportKDoc = false
@@ -49,6 +82,7 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
     fun build(): List<String> = buildHeader().render(shouldExportKDoc)
 
     @InternalKotlinNativeApi
+    @Suppress("EXPOSED_FUNCTION_RETURN_TYPE")
     fun buildInterface(): ObjCExportedInterface {
         val headerLines = build()
         return ObjCExportedInterface(generatedClasses, extensions, topLevel, headerLines, namer, mapper)
@@ -100,7 +134,7 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
      * We need to do so because we want to make the order of declarations stable.
      */
     private fun MemberScope.collectClasses(collector: MutableCollection<ClassDescriptor>) {
-        getContributedDescriptors()
+        getContributedDescriptors(DescriptorKindFilter.CLASSIFIERS)
             .asSequence()
             .filterIsInstance<ClassDescriptor>()
             .forEach {
@@ -113,12 +147,21 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
     }
 
     private fun translatePackageFragments() {
+        isTranslatingPackageFragments = true
+        try {
+            translatePackageFragmentsInternal()
+        } finally {
+            isTranslatingPackageFragments = false
+        }
+    }
+
+    private fun translatePackageFragmentsInternal() {
         val packageFragments = moduleDescriptors
             .flatMap { it.getPackageFragments() }
             .makePackagesOrderStable()
 
         packageFragments.forEach { packageFragment ->
-            packageFragment.getMemberScope().getContributedDescriptors()
+            packageFragment.getMemberScope().getContributedDescriptors(DescriptorKindFilter.CALLABLES)
                 .asSequence()
                 .filterIsInstance<CallableMemberDescriptor>()
                 .filter { mapper.shouldBeExposed(it) }
@@ -140,6 +183,12 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
 
         packageFragments.forEach { packageFragment ->
             packageFragment.getMemberScope().collectClasses(classesToTranslate)
+        }
+
+        classesToTranslate.forEach {
+            if (mapper.shouldBeExposed(it)) {
+                it.collectSuperClassesAndInterfaces(requiredSuperClasses)
+            }
         }
 
         classesToTranslate.makeClassesOrderStable().forEach { translateClass(it) }
@@ -164,17 +213,27 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
      * @see generateExtraClassEarly
      * @see generateExtraInterfaceEarly
      */
-    private fun translateExtraClasses() {
-        while (extraClassesToTranslate.isNotEmpty()) {
-            val descriptor = extraClassesToTranslate.first()
-            extraClassesToTranslate -= descriptor
+    private fun translateExtraClass(descriptor: ClassDescriptor) {
+        if (!processedExtraClasses.add(descriptor)) return
 
-            assert(shouldTranslateExtraClass(descriptor)) { "Shouldn't be queued for translation: $descriptor" }
+        val subclasses = extraClassesToTranslate.filter { it.getCachedSuperClassNotAny() == descriptor }
+        subclasses.forEach { translateExtraClass(it) }
+
+        if (descriptor in approvedExtraClassesToTranslate || shouldTranslateExtraClass(descriptor)) {
             if (descriptor.isInterface) {
                 generateInterface(descriptor)
             } else {
                 generateClass(descriptor)
             }
+        }
+    }
+
+    private fun translateExtraClasses() {
+        while (extraClassesToTranslate.isNotEmpty()) {
+            val descriptor = extraClassesToTranslate.first()
+            extraClassesToTranslate -= descriptor
+
+            translateExtraClass(descriptor)
         }
     }
 
@@ -186,7 +245,40 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
         stubs.add(translator.translateExtensions(classDescriptor, declarations))
     }
 
-    protected open fun shouldTranslateExtraClass(descriptor: ClassDescriptor): Boolean = true
+    @OptIn(K1Deprecation::class)
+    internal fun ClassDescriptor.isStdlibException(): Boolean {
+        val nameString = this.name.asString()
+        return (nameString.endsWith("Exception") || nameString.endsWith("Error") || nameString == "Throwable") &&
+                this.module.isNativeStdlib() &&
+                this.isSubclassOf(this.builtIns.throwable)
+    }
+
+    private fun shouldTranslateExtraClassStatic(descriptor: ClassDescriptor, fqName: FqName?) = when {
+        isCacheStatic(descriptor, fqName) ||
+        (descriptor.annotations.hasAnnotation(FqName("kotlin.native.ObjCName")) && !objcExportOmitExtraClasses) ||
+        (descriptor.containingDeclaration as? ClassDescriptor)?.let { shouldTranslateExtraClass(it) } == true ||
+        fqName?.let { it in extensionClassFqNames } == true -> true
+        else -> false
+    }
+
+    private fun isCacheStatic(descriptor: ClassDescriptor, fqName: FqName?) = shouldTranslateExtraClassStaticCache.getOrPut(descriptor) { 
+        descriptor.module in moduleDescriptors ||
+        KotlinBuiltIns.isArrayOrPrimitiveArray(descriptor) ||
+        descriptor.isStdlibException() ||
+        (currentlyTranslatingClass?.annotations?.hasAnnotation(FqName("kotlin.native.ObjCName")) == true && !objcExportOmitExtraClasses) ||
+        fqName?.asString()?.let {
+            it.startsWith("kotlin.native.") ||
+            it.endsWith("Iterator")
+        } == true
+     }
+
+    protected open fun shouldTranslateExtraClass(descriptor: ClassDescriptor): Boolean {
+        val fqName = descriptor.fqNameOrNull()
+        return shouldTranslateExtraClassStatic(descriptor, fqName) ||
+            fqName?.let { it in requiredSuperClasses } == true ||
+            descriptor.isFromCInteropLibrary()
+    }
+
 
     internal fun generateExtraClassEarly(descriptor: ClassDescriptor) {
         if (shouldTranslateExtraClass(descriptor)) generateClass(descriptor)
@@ -196,21 +288,61 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
         if (shouldTranslateExtraClass(descriptor)) generateInterface(descriptor)
     }
 
+    internal fun ClassDescriptor.collectSuperClassesAndInterfaces(collector: MutableSet<FqName>) {
+        val superClass = getCachedSuperClassNotAny()
+        if (superClass != null) {
+            val superFqName = superClass.fqNameOrNull()
+            if (superFqName != null && collector.add(superFqName)) {
+                superClass.collectSuperClassesAndInterfaces(collector)
+            }
+        }
+        getSuperInterfaces().forEach { superInterface ->
+            val interfaceFqName = superInterface.fqNameOrNull()
+            if (interfaceFqName != null && collector.add(interfaceFqName)) {
+                superInterface.collectSuperClassesAndInterfaces(collector)
+            }
+        }
+    }
+
+
     private fun generateClass(descriptor: ClassDescriptor) {
         if (!generatedClasses.add(descriptor)) return
-        val translatedClass = translator.translateClass(descriptor)
-        stubs.addAll(translatedClass.auxiliaryDeclarations)
-        stubs.add(translatedClass.objCInterface)
+        currentlyTranslatingClass = descriptor
+        try {
+            val superClass = descriptor.getCachedSuperClassNotAny()
+            if (superClass != null) {
+                superClass.fqNameOrNull()?.let { requiredSuperClasses.add(it) }
+            }
+            descriptor.getSuperInterfaces().forEach { superInterface ->
+                superInterface.fqNameOrNull()?.let { requiredSuperClasses.add(it) }
+            }
+
+            val translatedClass = translator.translateClass(descriptor)
+            stubs.addAll(translatedClass.auxiliaryDeclarations)
+            stubs.add(translatedClass.objCInterface)
+        } finally {
+            currentlyTranslatingClass = null
+        }
     }
 
     private fun generateInterface(descriptor: ClassDescriptor) {
         if (!generatedClasses.add(descriptor)) return
-        val stub = translator.translateInterface(descriptor)
-        stubs.add(stub)
+        currentlyTranslatingClass = descriptor
+        try {
+            descriptor.getSuperInterfaces().forEach { superInterface ->
+                superInterface.fqNameOrNull()?.let { requiredSuperClasses.add(it) }
+            }
+
+            val stub = translator.translateInterface(descriptor)
+            stubs.add(stub)
+        } finally {
+            currentlyTranslatingClass = null
+        }
     }
 
     internal fun requireClassOrInterface(descriptor: ClassDescriptor) {
         if (shouldTranslateExtraClass(descriptor) && descriptor !in generatedClasses) {
+            approvedExtraClassesToTranslate += descriptor
             extraClassesToTranslate += descriptor
         }
     }
@@ -249,6 +381,7 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
             objcExportBlockExplicitParameterNames: Boolean,
             shouldExportKDoc: Boolean,
             additionalImports: List<String>,
+            objcExportOmitExtraClasses: Boolean = false,
         ): ObjCExportHeaderGenerator = ObjCExportHeaderGeneratorImpl(
             moduleDescriptors,
             mapper,
@@ -257,7 +390,8 @@ abstract class ObjCExportHeaderGenerator @InternalKotlinNativeApi constructor(
             objcGenerics,
             objcExportBlockExplicitParameterNames,
             shouldExportKDoc,
-            additionalImports
+            additionalImports,
+            objcExportOmitExtraClasses
         )
     }
 }

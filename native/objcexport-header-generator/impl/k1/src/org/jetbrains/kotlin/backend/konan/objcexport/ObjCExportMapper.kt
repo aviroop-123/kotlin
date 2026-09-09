@@ -52,58 +52,36 @@ class ObjCExportMapper(
     }
 }
 
-internal fun isSpecialMapped(descriptor: ClassDescriptor): Boolean {
-    // TODO: this method duplicates some of the [ObjCExportTranslatorImpl.mapReferenceType] logic.
-    return KotlinBuiltIns.isAny(descriptor) ||
-        descriptor.getAllSuperClassifiers().any { it is ClassDescriptor && CustomTypeMappers.hasMapper(it) }
-}
+private val isSpecialMappedCache = java.lang.ThreadLocal.withInitial { mutableMapOf<ClassDescriptor, Boolean>() }
+private val classIfCategoryCache = java.lang.ThreadLocal.withInitial { mutableMapOf<CallableMemberDescriptor, ClassDescriptor?>() }
+private val classIfCategoryTypeCache = java.lang.ThreadLocal.withInitial { mutableMapOf<KotlinType, ClassDescriptor?>() }
 
-/**
- * Return null when:
- * 1. callable [descriptor] is not top level function or property
- * 2. callable [descriptor] doesn't have extension
- * 3. see other cases at [getClassIfCategory] with param [KotlinType]
- *
- * In other cases returns extension type:
- * ```kotlin
- * fun Foo.bar() = Unit
- * getClassIfCategory(bar) > Foo
- * ```
- */
+internal fun isSpecialMapped(descriptor: ClassDescriptor): Boolean =
+    isSpecialMappedCache.get().getOrPut(descriptor) {
+        KotlinBuiltIns.isAny(descriptor) ||
+            descriptor.getAllSuperClassifiers().any { it is ClassDescriptor && CustomTypeMappers.hasMapper(it) }
+    }
+
 internal fun getClassIfCategory(descriptor: CallableMemberDescriptor): ClassDescriptor? {
     if (descriptor.dispatchReceiverParameter != null) return null
-
-    val extensionReceiverType = descriptor.extensionReceiverParameter?.type ?: return null
-
-    return getClassIfCategory(extensionReceiverType)
-}
-
-/**
- * Returns null when:
- * 1. [extensionReceiverType] is extension of [kotlinx.cinterop.ObjCObject]
- * 2. [extensionReceiverType] is interface
- * 3. [extensionReceiverType] is inlined
- * 4. [extensionReceiverType] is [isSpecialMapped] == true
- *
- * In other cases returns extension type:
- * ```kotlin
- * fun Foo.bar() = Unit
- * getClassIfCategory(bar) > Foo
- * ```
- */
-internal fun getClassIfCategory(extensionReceiverType: KotlinType): ClassDescriptor? {
-    // FIXME: this code must rely on type mapping instead of copying its logic.
-
-    if (extensionReceiverType.isObjCObjectType()) return null
-
-    val erasedClass = extensionReceiverType.getErasedTypeClass()
-    return if (!erasedClass.isInterface && !erasedClass.isInlined() && !isSpecialMapped(erasedClass)) {
-        erasedClass
-    } else {
-        // E.g. receiver is protocol, or some type with custom mapping.
-        null
+    return classIfCategoryCache.get().getOrPut(descriptor) {
+        val extensionReceiverType = descriptor.extensionReceiverParameter?.type ?: return@getOrPut null
+        getClassIfCategory(extensionReceiverType)
     }
 }
+
+internal fun getClassIfCategory(extensionReceiverType: KotlinType): ClassDescriptor? =
+    classIfCategoryTypeCache.get().getOrPut(extensionReceiverType) {
+        if (extensionReceiverType.isObjCObjectType()) return@getOrPut null
+        val erasedClass = extensionReceiverType.getErasedTypeClass()
+        if (!erasedClass.isInterface && !erasedClass.isInlined() && !isSpecialMapped(erasedClass)) {
+            erasedClass
+        } else {
+            null
+        }
+    }
+
+
 
 private fun isSealedClassConstructor(descriptor: ConstructorDescriptor) = descriptor.constructedClass.isSealed()
 
@@ -121,22 +99,29 @@ private fun isComponentNMethod(method: CallableMemberDescriptor): Boolean {
 }
 
 // Note: partially duplicated in ObjCExportLazyImpl.translateTopLevels.
-@InternalKotlinNativeApi
-fun ObjCExportMapper.shouldBeExposed(descriptor: CallableMemberDescriptor): Boolean = when {
-    !descriptor.isEffectivelyPublicApi -> false
-    descriptor.isExpect -> false
-    isHiddenByDeprecation(descriptor) -> false
-    descriptor is ConstructorDescriptor && isSealedClassConstructor(descriptor) -> false
-    // KT-42641. Don't expose componentN methods of data classes
-    // because they are useless in Objective-C/Swift.
-    isComponentNMethod(descriptor) && descriptor.overriddenDescriptors.isEmpty() -> false
-    descriptor.contextReceiverParameters.isNotEmpty() -> false
-    @OptIn(K1Deprecation::class)
-    descriptor.isDeserializedAndHasCompanionExtensionReceiver -> false
-    descriptor.isHiddenFromObjC() -> false
-    !entryPoints.shouldBeExposed(descriptor) -> false
-    else -> true
+private val shouldBeExposedCallableCache = java.lang.ThreadLocal.withInitial {
+    mutableMapOf<Pair<ObjCExportMapper, CallableMemberDescriptor>, Boolean>()
 }
+
+@InternalKotlinNativeApi
+fun ObjCExportMapper.shouldBeExposed(descriptor: CallableMemberDescriptor): Boolean =
+    shouldBeExposedCallableCache.get().getOrPut(this to descriptor) {
+        when {
+            !descriptor.isEffectivelyPublicApi -> false
+            descriptor.isExpect -> false
+            isHiddenByDeprecation(descriptor) -> false
+            descriptor is ConstructorDescriptor && isSealedClassConstructor(descriptor) -> false
+            // KT-42641. Don't expose componentN methods of data classes
+            // because they are useless in Objective-C/Swift.
+            isComponentNMethod(descriptor) && descriptor.overriddenDescriptors.isEmpty() -> false
+            descriptor.contextReceiverParameters.isNotEmpty() -> false
+            @OptIn(K1Deprecation::class)
+            descriptor.isDeserializedAndHasCompanionExtensionReceiver -> false
+            descriptor.isHiddenFromObjC() -> false
+            !entryPoints.shouldBeExposed(descriptor) -> false
+            else -> true
+        }
+    }
 
 private fun AnnotationDescriptor.hidesFromObjC(): Boolean =
     annotationClass?.annotations?.any { it.fqName == KonanFqNames.hidesFromObjC } ?: false

@@ -89,9 +89,19 @@ fun computeDownwardClosure(
         }
     }
 
+    fun processProperty(descriptor: PropertyDescriptor) {
+        processCallable(descriptor)
+        descriptor.getter?.let { processCallable(it) }
+        descriptor.setter?.let { processCallable(it) }
+    }
+
     fun processClass(descriptor: ClassDescriptor) {
+        for (constructor in descriptor.constructors) {
+            processCallable(constructor)
+        }
         descriptor.unsubstitutedMemberScope.getContributedDescriptors().forEach { descriptor ->
             when (descriptor) {
+                is PropertyDescriptor -> processProperty(descriptor)
                 is CallableMemberDescriptor -> processCallable(descriptor)
                 is ClassDescriptor -> processClass(descriptor)
             }
@@ -102,6 +112,7 @@ fun computeDownwardClosure(
         it.getPackageFragments().forEach { fragment ->
             fragment.getMemberScope().getContributedDescriptors().forEach { descriptor ->
                 when (descriptor) {
+                    is PropertyDescriptor -> processProperty(descriptor)
                     is CallableMemberDescriptor -> processCallable(descriptor)
                     is ClassDescriptor -> processClass(descriptor)
                 }

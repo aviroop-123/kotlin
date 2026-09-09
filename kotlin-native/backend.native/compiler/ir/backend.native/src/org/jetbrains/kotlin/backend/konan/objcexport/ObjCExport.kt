@@ -57,7 +57,7 @@ internal fun produceObjCExportInterface(
     val entryPoints = config.objcEntryPoints
     val expandEntryPoints = config.configuration.getBoolean(BinaryOptions.objcExportExpandEntryPoints)
     val effectiveEntryPoints = if (entryPoints != ObjCEntryPoints.ALL && expandEntryPoints) {
-        ObjCEntryPoints.create(computeDownwardClosure(entryPoints, moduleDescriptors))
+        ObjCEntryPoints.create(computeDownwardClosure(entryPoints, moduleDescriptor.allDependencyModules))
     } else {
         entryPoints
     }
@@ -74,6 +74,7 @@ internal fun produceObjCExportInterface(
     val errorOnNameCollisions = config.configuration.getBoolean(BinaryOptions.objcExportErrorOnNameCollisions)
     val explicitMethodFamily = config.configuration.getBoolean(BinaryOptions.objcExportExplicitMethodFamily)
     val objcExportBlockExplicitParameterNames = config.configuration.get(BinaryOptions.objcExportBlockExplicitParameterNames, false)
+    val objcExportOmitExtraClasses = config.configuration.getBoolean(BinaryOptions.objcExportOmitExtraClasses)
 
     val problemCollector = ObjCExportCompilerProblemCollector(context)
 
@@ -98,7 +99,8 @@ internal fun produceObjCExportInterface(
     val additionalImports = context.config.configuration.getNotNull(NativeConfigurationKeys.FRAMEWORK_IMPORT_HEADERS)
     val headerGenerator = ObjCExportHeaderGenerator.createInstance(
             moduleDescriptors, mapper, namer, problemCollector, objcGenerics, objcExportBlockExplicitParameterNames, shouldExportKDoc = shouldExportKDoc,
-            additionalImports = additionalImports)
+            additionalImports = additionalImports,
+            objcExportOmitExtraClasses = objcExportOmitExtraClasses)
     headerGenerator.translateModule()
     return headerGenerator.buildInterface()
 }
@@ -238,15 +240,25 @@ private fun ObjCExportedInterface.generateWorkaroundForSwiftSR10177(generationSt
     )
 
     val source = createTempFile("protocols", ".m").apply { deleteOnExit() }
-    source.writeLines(headerLines + protocolsStub)
+    val swiftNameAttributeRegex = """ ?__attribute__\(\(swift_name\("[^"]*"\)\)\)""".toRegex()
+    val filteredHeaderLines = headerLines.map { it.replace(swiftNameAttributeRegex, "") }
+    source.writeLines(filteredHeaderLines + protocolsStub)
 
     val bitcode = createTempFile("protocols", ".bc").apply { deleteOnExit() }
 
+    val platform = generationState.config.platform
+    val resourceDirArgs = platform.configurables.llvmVersion?.let { version ->
+        listOf("-isystem", "${platform.configurables.absoluteLlvmHome}/lib/clang/$version/include")
+    } ?: emptyList()
+
     val clangCommand = generationState.config.clang.clangC(
-            source.absolutePathString(),
-            "-O2",
-            "-emit-llvm",
-            "-c", "-o", bitcode.absolutePathString()
+            *(listOf(
+                source.absolutePathString(),
+                "-O0",
+                "-w",
+                "-emit-llvm",
+                "-c", "-o", bitcode.absolutePathString()
+            ) + resourceDirArgs).toTypedArray()
     )
 
     val result = Command(clangCommand).getResult(withErrors = true)

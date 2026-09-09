@@ -20,6 +20,13 @@ import org.jetbrains.kotlin.konan.properties.KonanPropertiesLoader
 import org.jetbrains.kotlin.konan.util.ProgressCallback
 import java.util.*
 
+class CrossTool(
+    target: KonanTarget,
+    properties: Properties,
+    dependenciesDir: String?,
+    progressCallback: ProgressCallback,
+) : AppleConfigurables, KonanPropertiesLoader(target, properties, dependenciesDir, progressCallback = progressCallback) { }
+
 class GccConfigurablesImpl(target: KonanTarget, properties: Properties, dependenciesRoot: String?, progressCallback: ProgressCallback) : GccConfigurables,
     KonanPropertiesLoader(target, properties, dependenciesRoot, progressCallback = progressCallback), ConfigurablesWithEmulator {
     override val dependencies: List<String>
@@ -39,7 +46,10 @@ fun loadConfigurables(
 ): Configurables = when (target.family) {
     Family.LINUX -> GccConfigurablesImpl(target, properties, dependenciesRoot, progressCallback)
 
-    Family.TVOS, Family.WATCHOS, Family.IOS, Family.OSX -> AppleConfigurablesImpl(target, properties, dependenciesRoot, progressCallback)
+    Family.TVOS, Family.WATCHOS, Family.IOS, Family.OSX ->
+        if (HostManager.hostIsLinux) CrossTool(target, properties, dependenciesRoot, progressCallback)
+        else AppleConfigurablesImpl(target, properties, dependenciesRoot, progressCallback)
+
 
     Family.ANDROID -> AndroidConfigurablesImpl(target, properties, dependenciesRoot, progressCallback)
 

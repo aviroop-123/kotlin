@@ -31,6 +31,8 @@ import org.jetbrains.kotlin.resolve.annotations.argumentValue
 import org.jetbrains.kotlin.resolve.descriptorUtil.isSubclassOf
 import org.jetbrains.kotlin.resolve.descriptorUtil.module
 import org.jetbrains.kotlin.resolve.descriptorUtil.propertyIfAccessor
+import org.jetbrains.kotlin.resolve.descriptorUtil.getSuperClassNotAny
+import org.jetbrains.kotlin.resolve.descriptorUtil.getSuperInterfaces
 import org.jetbrains.kotlin.resolve.source.PsiSourceFile
 
 internal interface ObjCExportNameTranslator {
@@ -896,9 +898,24 @@ class ObjCExportNamerImpl(
         data class Conflict(val conflictingElement: Any) : AssignResult()
     }
 
+    private object ManglingIncompatibleClasses {
+        // https://youtrack.jetbrains.com/issue/KT-78532
+
+        val classNames =
+            setOf("Appendable", "Instant", "StringBuilder").map { str -> Name.identifier(str) }.toSet()
+
+        operator fun contains(descriptor: DeclarationDescriptor?): Boolean {
+            if (descriptor == null) return false
+            return descriptor.name in classNames ||
+              (descriptor.name.asString() == "Companion" && contains(descriptor.containingDeclaration))
+        }
+    }
+
     private abstract inner class Mapping<in T : Any, N>() {
         private val elementToName = mutableMapOf<T, N>()
         private val nameToElements = mutableMapOf<N, MutableList<T>>()
+        private val memberIndex = mutableMapOf<N, MutableMap<ClassDescriptor, MutableList<T>>>()
+        private val topLevelIndex = mutableMapOf<Pair<N, SourceFile>, MutableList<T>>()
 
         abstract fun conflict(first: T, second: T): Boolean
         open fun reserved(name: N) = false
@@ -916,15 +933,22 @@ class ObjCExportNamerImpl(
                 if (!reportedCollision) {
                     reportedCollision = true
                     val conflict = when (res) {
-                        is AssignResult.Conflict if res.conflictingElement is DeclarationDescriptor ->
-                            DescriptorRenderer.COMPACT_WITH_SHORT_TYPES.render(res.conflictingElement)
-                        is AssignResult.Conflict -> "${res.conflictingElement}"
+                        is AssignResult.Conflict -> {
+                            val conflictingElement = res.conflictingElement
+                            if (conflictingElement is DeclarationDescriptor) {
+                                DescriptorRenderer.COMPACT_WITH_SHORT_TYPES.render(conflictingElement)
+                            } else {
+                                "$conflictingElement"
+                            }
+                        }
                         AssignResult.Reserved -> "a keyword or a reserved name"
                     }
                     when (configuration.nameCollisionMode) {
                         ObjCExportNameCollisionMode.ERROR -> {
                             if (element is DeclarationDescriptor) {
-                                problemCollector.reportError(element, "name is mangled when generating Objective-C header because it conflicts with $conflict")
+                                if (element.containingDeclaration !in ManglingIncompatibleClasses) {
+                                    problemCollector.reportError(element, "name is mangled when generating Objective-C header because it conflicts with $conflict")
+                                }
                             } else {
                                 problemCollector.reportError("name \"$it\" is mangled when generating Objective-C header because it conflicts with $conflict")
                             }
@@ -953,14 +977,70 @@ class ObjCExportNamerImpl(
 
             if (reserved(name)) return AssignResult.Reserved
 
-            nameToElements[name].orEmpty().firstOrNull { conflict(element, it) }?.let {
-                return AssignResult.Conflict(it)
+            if (element is CallableMemberDescriptor) {
+                if (isTopLevel(element)) {
+                    val sourceFile = element.propertyIfAccessor.findSourceFile()
+                    topLevelIndex[Pair(name, sourceFile)].orEmpty().firstOrNull { conflict(element, it) }?.let {
+                        return AssignResult.Conflict(it)
+                    }
+                } else {
+                    val elementClass = getClassIfCategory(element) ?: element.containingDeclaration as? ClassDescriptor
+                    if (elementClass != null) {
+                        val nameMap = memberIndex[name]
+                        if (nameMap != null) {
+                            nameMap[elementClass].orEmpty().firstOrNull { conflict(element, it) }?.let {
+                                return AssignResult.Conflict(it)
+                            }
+
+                            for (superClass in elementClass.getSuperclasses()) {
+                                if (superClass != elementClass) {
+                                    nameMap[superClass].orEmpty().firstOrNull { conflict(element, it) }?.let {
+                                        return AssignResult.Conflict(it)
+                                    }
+                                }
+                            }
+
+                            if (!elementClass.isFinalClass) {
+                                for (entry in nameMap) {
+                                    val otherClass = entry.key
+                                    val list = entry.value
+                                    if (otherClass != elementClass && otherClass !in elementClass.getSuperclasses()) {
+                                        if (mapper.canHaveCommonSubtype(elementClass, otherClass, configuration.ignoreInterfaceMethodCollisions)) {
+                                            list.firstOrNull { conflict(element, it) }?.let {
+                                                return AssignResult.Conflict(it)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        nameToElements[name].orEmpty().firstOrNull { conflict(element, it) }?.let {
+                            return AssignResult.Conflict(it)
+                        }
+                    }
+                }
+            } else {
+                nameToElements[name].orEmpty().firstOrNull { conflict(element, it) }?.let {
+                    return AssignResult.Conflict(it)
+                }
             }
 
             if (!local) {
                 nameToElements.getOrPut(name) { mutableListOf() } += element
-
                 elementToName[element] = name
+
+                if (element is CallableMemberDescriptor) {
+                    if (isTopLevel(element)) {
+                        val sourceFile = element.propertyIfAccessor.findSourceFile()
+                        topLevelIndex.getOrPut(Pair(name, sourceFile)) { mutableListOf() } += element
+                    } else {
+                        val clazz = getClassIfCategory(element) ?: element.containingDeclaration as? ClassDescriptor
+                        if (clazz != null) {
+                            memberIndex.getOrPut(name) { mutableMapOf() }.getOrPut(clazz) { mutableListOf() } += element
+                        }
+                    }
+                }
             }
 
             return AssignResult.Success
@@ -971,6 +1051,18 @@ class ObjCExportNamerImpl(
 
             nameToElements[name] = mutableListOf(element)
             elementToName[element] = name
+
+            if (element is CallableMemberDescriptor) {
+                if (isTopLevel(element)) {
+                    val sourceFile = element.propertyIfAccessor.findSourceFile()
+                    topLevelIndex.getOrPut(Pair(name, sourceFile)) { mutableListOf() } += element
+                } else {
+                    val clazz = getClassIfCategory(element) ?: element.containingDeclaration as? ClassDescriptor
+                    if (clazz != null) {
+                        memberIndex.getOrPut(name) { mutableMapOf() }.getOrPut(clazz) { mutableListOf() } += element
+                    }
+                }
+            }
         }
     }
 
@@ -984,17 +1076,88 @@ private inline fun StringBuilder.mangledSequence(crossinline mangle: StringBuild
 
 private fun StringBuilder.mangledBySuffixUnderscores() = this.mangledSequence { append("_") }
 
+private class NamerStats {
+    var totalQueries: Long = 0
+    var cacheHits: Long = 0
+    var cacheMisses: Long = 0
+    var subclassCalls: Long = 0
+}
+
+private val statsHolder = java.lang.ThreadLocal.withInitial { NamerStats() }
+private val superclassCache = java.lang.ThreadLocal.withInitial { mutableMapOf<ClassDescriptor, Set<ClassDescriptor>>() }
+
+fun clearObjCExportNamerMemoizationCaches() {
+    val stats = statsHolder.get()
+    val logger = java.util.logging.Logger.getLogger("ObjCExportNamer")
+    logger.warning("ObjCExportNamer Memoization Stats: " +
+        "subclassCalls=${stats.subclassCalls}, " +
+        "totalQueries=${stats.totalQueries}, " +
+        "cacheHits=${stats.cacheHits}, " +
+        "cacheMisses=${stats.cacheMisses}, " +
+        "cacheSize=${superclassCache.get().size}"
+    )
+    stats.subclassCalls = 0
+    stats.totalQueries = 0
+    stats.cacheHits = 0
+    stats.cacheMisses = 0
+
+    superclassCache.get().clear()
+}
+
+private fun ClassDescriptor.getSuperclasses(): Set<ClassDescriptor> {
+    val stats = statsHolder.get()
+    stats.totalQueries++
+    val cache = superclassCache.get()
+    val cached = cache[this]
+    if (cached != null) {
+        stats.cacheHits++
+        return cached
+    }
+    stats.cacheMisses++
+    val result = mutableSetOf<ClassDescriptor>()
+    fun traverse(clazz: ClassDescriptor) {
+        if (result.add(clazz)) {
+            for (supertype in clazz.typeConstructor.supertypes) {
+                val superClassifier = supertype.constructor.declarationDescriptor as? ClassDescriptor
+                if (superClassifier != null) {
+                    traverse(superClassifier)
+                }
+            }
+        }
+    }
+    traverse(this)
+    cache[this] = result
+    return result
+}
+
+private fun ClassDescriptor.isSubclassOfFast(superClass: ClassDescriptor): Boolean {
+    statsHolder.get().subclassCalls++
+    if (this == superClass) return true
+    return this.getSuperclasses().contains(superClass)
+}
+
 private fun ObjCExportMapper.canHaveCommonSubtype(
     first: ClassDescriptor,
     second: ClassDescriptor,
     ignoreInterfaceMethodCollisions: Boolean,
 ): Boolean {
-    if (first.isSubclassOf(second) || second.isSubclassOf(first)) {
-        return true
+    if (first == second) return true
+
+    val firstFinal = first.isFinalClass
+    val secondFinal = second.isFinalClass
+
+    if (firstFinal && secondFinal) return false
+
+    if (firstFinal) {
+        return first.isSubclassOfFast(second)
     }
 
-    if (first.isFinalClass || second.isFinalClass) {
-        return false
+    if (secondFinal) {
+        return second.isSubclassOfFast(first)
+    }
+
+    if (first.isSubclassOfFast(second) || second.isSubclassOfFast(first)) {
+        return true
     }
 
     return (first.isInterface || second.isInterface) && !ignoreInterfaceMethodCollisions
@@ -1014,11 +1177,11 @@ private fun ObjCExportMapper.canBeInheritedBySameClass(
     val secondClass = getClassIfCategory(second) ?: second.containingDeclaration as ClassDescriptor
 
     if (first is ConstructorDescriptor) {
-        return firstClass == secondClass || second !is ConstructorDescriptor && firstClass.isSubclassOf(secondClass)
+        return firstClass == secondClass || second !is ConstructorDescriptor && firstClass.isSubclassOfFast(secondClass)
     }
 
     if (second is ConstructorDescriptor) {
-        return secondClass == firstClass || first !is ConstructorDescriptor && secondClass.isSubclassOf(firstClass)
+        return secondClass == firstClass || first !is ConstructorDescriptor && secondClass.isSubclassOfFast(firstClass)
     }
 
     return canHaveCommonSubtype(firstClass, secondClass, ignoreInterfaceMethodCollisions)

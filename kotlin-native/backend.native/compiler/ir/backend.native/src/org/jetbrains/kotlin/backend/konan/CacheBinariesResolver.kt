@@ -47,12 +47,14 @@ internal fun resolveCacheBinaries(
         val list = when (cache.kind) {
             CachedLibraries.Kind.DYNAMIC -> dynamicCaches
             CachedLibraries.Kind.STATIC -> staticCaches
-            CachedLibraries.Kind.HEADER -> error("Header cache ${cache.path} cannot be used for linking")
+            CachedLibraries.Kind.HEADER -> null
         }
 
-        list += if (dependency.kind is DependenciesTracker.DependencyKind.CertainFiles && cache is CachedLibraries.Cache.PerFile)
-            dependency.kind.files.map { cache.getFileBinaryPath(it.name) }
-        else cache.binariesPaths
+        if (list != null) {
+            list += if (dependency.kind is DependenciesTracker.DependencyKind.CertainFiles && cache is CachedLibraries.Cache.PerFile)
+                dependency.kind.files.map { cache.getFileBinaryPath(it.name) }
+            else cache.binariesPaths
+        }
     }
     return ResolvedCacheBinaries(static = staticCaches, dynamic = dynamicCaches)
 }

@@ -24,6 +24,7 @@ import org.jetbrains.kotlin.ir.objcinterop.IrObjCOverridabilityCondition
 import org.jetbrains.kotlin.ir.util.ExternalDependenciesGenerator
 import org.jetbrains.kotlin.ir.util.ReferenceSymbolTable
 import org.jetbrains.kotlin.ir.util.SymbolTable
+import org.jetbrains.kotlin.konan.target.CompilerOutputKind
 import org.jetbrains.kotlin.library.KotlinLibrary
 import org.jetbrains.kotlin.library.isHeader
 import org.jetbrains.kotlin.library.metadata.DeserializedKlibModuleOrigin
@@ -95,7 +96,9 @@ internal fun LinkKlibsContext.linkKlibs(
 
     generateImplForCStructsAndEnums(irLinker, irBuiltIns, symbols)
 
-    config.configuration.checkNoUnboundSymbols(symbolTable, "at the end of IR linkage process")
+    if (config.produce != CompilerOutputKind.HEADER_CACHE) {
+        config.configuration.checkNoUnboundSymbols(symbolTable, "at the end of IR linkage process")
+    }
 
     val modules = irLinker.modules
 
@@ -167,6 +170,7 @@ private fun LinkKlibsContext.createIrLinker(moduleDescriptor: ModuleDescriptor, 
             irDiagnosticReporter = irDiagnosticReporter,
             libraryBeingCached = config.libraryToCache,
             externalOverridabilityConditions = listOf(IrObjCOverridabilityCondition),
+            skipFakeOverrideGeneration = config.produce == CompilerOutputKind.HEADER_CACHE,
     )
 }
 

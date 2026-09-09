@@ -27,12 +27,14 @@ import org.jetbrains.kotlin.ir.objcinterop.isExternalObjCClass
 import org.jetbrains.kotlin.ir.util.*
 import org.jetbrains.kotlin.ir.visitors.IrVisitorVoid
 import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
+import org.jetbrains.kotlin.konan.target.CompilerOutputKind
 
 internal class CacheInfoBuilder(
         private val generationState: NativeGenerationState,
         private val moduleDeserializer: KonanPartialModuleDeserializer,
         private val irModule: IrModuleFragment
 ) {
+    private val isHeaderCache = generationState.config.produce == CompilerOutputKind.HEADER_CACHE
     fun build() {
         if (!generationState.config.producePerFileCache)
             generationState.klibHash = SerializedKlibFingerprint(moduleDeserializer.klib.path.toFile()).klibFingerprint
@@ -147,26 +149,36 @@ internal class CacheInfoBuilder(
             override fun visitCall(expression: IrCall) {
                 expression.acceptChildrenVoid(this)
 
-                processFunction(expression.symbol.owner)
+                if (!isHeaderCache || expression.symbol.isBound) {
+                    processFunction(expression.symbol.owner)
+                }
             }
 
             override fun visitConstructorCall(expression: IrConstructorCall) {
                 expression.acceptChildrenVoid(this)
 
-                processFunction(expression.symbol.owner)
+                if (!isHeaderCache || expression.symbol.isBound) {
+                    processFunction(expression.symbol.owner)
+                }
             }
 
             override fun visitFunctionReference(expression: IrFunctionReference) {
                 expression.acceptChildrenVoid(this)
 
-                processFunction(expression.symbol.owner)
+                if (!isHeaderCache || expression.symbol.isBound) {
+                    processFunction(expression.symbol.owner)
+                }
             }
 
             override fun visitPropertyReference(expression: IrPropertyReference) {
                 expression.acceptChildrenVoid(this)
 
-                expression.getter?.owner?.let { processFunction(it) }
-                expression.setter?.owner?.let { processFunction(it) }
+                if (!isHeaderCache || expression.getter?.isBound == true) {
+                    processFunction(expression.getter!!.owner)
+                }
+                if (!isHeaderCache || expression.setter?.isBound == true) {
+                    processFunction(expression.setter!!.owner)
+                }
             }
         })
     }
