@@ -9,6 +9,7 @@ import com.intellij.lang.LighterASTNode
 import com.intellij.util.diff.FlyweightCapableTreeStructure
 import org.jetbrains.kotlin.KtSourceFile
 import org.jetbrains.kotlin.KtSourceFileLinesMapping
+import org.jetbrains.kotlin.config.AnalysisFlags
 import org.jetbrains.kotlin.diagnostics.DiagnosticReporter
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.builder.isScript
@@ -25,7 +26,15 @@ class LightTree2Fir(
 ) : AbstractTree2Fir() {
     override fun buildFirFile(code: CharSequence, sourceFile: KtSourceFile, linesMapping: KtSourceFileLinesMapping): FirFile {
         val errorListener = makeErrorListener(sourceFile)
-        val lightTree = KotlinLightParser.buildLightTree(code, sourceFile.isScript(), errorListener)
+        val headerMode = session.languageVersionSettings.getFlag(AnalysisFlags.headerMode)
+        val keepPropertyBodies = session.languageVersionSettings.getFlag(AnalysisFlags.headerModeKeepPropertyBodies)
+        val lightTree = KotlinLightParser.buildLightTree(
+            code,
+            sourceFile.isScript(),
+            errorListener,
+            headerMode = headerMode,
+            keepPropertyBodies = keepPropertyBodies,
+        )
         return buildFirFile(lightTree, sourceFile, linesMapping)
     }
 

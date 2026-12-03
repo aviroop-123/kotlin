@@ -84,7 +84,7 @@ abstract class AbstractLightTreeRawFirBuilder(
 
     override fun LighterASTNode.getChildrenAsArray(): Array<out LighterASTNode?> {
         val kidsRef = Ref<Array<LighterASTNode?>>()
-        tree.getChildren(this, kidsRef)
-        return kidsRef.get()
+        val count = tree.getChildren(this, kidsRef)
+        return if (count > 0) kidsRef.get() ?: emptyArray() else emptyArray()
     }
 }
