@@ -100,18 +100,28 @@ public class KotlinParsing extends AbstractKotlinParsing {
     private final static TokenSet CLASS_INTERFACE_SET = TokenSet.create(CLASS_KEYWORD, INTERFACE_KEYWORD);
 
     static KotlinParsing createForTopLevel(SemanticWhitespaceAwarePsiBuilder builder) {
-        return new KotlinParsing(builder, true, true);
+        return new KotlinParsing(builder, true, true, null);
     }
 
     static KotlinParsing createForTopLevelNonLazy(SemanticWhitespaceAwarePsiBuilder builder) {
-        return new KotlinParsing(builder, true, false);
+        return new KotlinParsing(builder, true, false, null);
     }
 
-    private static KotlinParsing createForByClause(SemanticWhitespaceAwarePsiBuilder builder, boolean isLazy) {
-        return new KotlinParsing(new SemanticWhitespaceAwarePsiBuilderForByClause(builder), false, isLazy);
+    static KotlinParsing createForTopLevelHeaderMode(SemanticWhitespaceAwarePsiBuilder builder, boolean keepPropertyBodies) {
+        return new KotlinParsing(builder, true, false, new HeaderModeState(keepPropertyBodies));
+    }
+
+    private static KotlinParsing createForByClause(
+            SemanticWhitespaceAwarePsiBuilder builder,
+            boolean isLazy,
+            @Nullable HeaderModeState headerModeState
+    ) {
+        return new KotlinParsing(new SemanticWhitespaceAwarePsiBuilderForByClause(builder), false, isLazy, headerModeState);
     }
 
     private final KotlinExpressionParsing myExpressionParsing;
+    @Nullable
+    private final HeaderModeState myHeaderModeState;
 
     private final FirstBefore lastDotAfterReceiverLParPattern = new FirstBefore(
             new AtSet(RECEIVER_TYPE_TERMINATORS),
@@ -145,8 +155,14 @@ public class KotlinParsing extends AbstractKotlinParsing {
                 }
             });
 
-    private KotlinParsing(SemanticWhitespaceAwarePsiBuilder builder, boolean isTopLevel, boolean isLazy) {
+    private KotlinParsing(
+            SemanticWhitespaceAwarePsiBuilder builder,
+            boolean isTopLevel,
+            boolean isLazy,
+            @Nullable HeaderModeState headerModeState
+    ) {
         super(builder, isLazy);
+        myHeaderModeState = headerModeState;
         myExpressionParsing = isTopLevel
                               ? new KotlinExpressionParsing(builder, this, isLazy)
                               : new KotlinExpressionParsing(builder, this, isLazy) {
@@ -160,9 +176,29 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
                                   @Override
                                   protected KotlinParsing create(SemanticWhitespaceAwarePsiBuilder builder) {
-                                      return createForByClause(builder, isLazy);
+                                      return createForByClause(builder, isLazy, myHeaderModeState);
                                   }
                               };
+    }
+
+    private boolean canPruneInHeaderMode() {
+        return myHeaderModeState != null && myHeaderModeState.keepBodyDepth == 0;
+    }
+
+    boolean shouldCollapseDiscardedBlocks() {
+        return myHeaderModeState != null && myHeaderModeState.collapseDiscardedExpressionBlocks;
+    }
+
+    private void enterKeptBody() {
+        if (myHeaderModeState != null) {
+            myHeaderModeState.keepBodyDepth++;
+        }
+    }
+
+    private void exitKeptBody() {
+        if (myHeaderModeState != null) {
+            myHeaderModeState.keepBodyDepth--;
+        }
     }
 
     /*
@@ -249,7 +285,13 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
         PsiBuilder.Marker blockMarker = mark();
 
-        myExpressionParsing.parseStatements(/*isScriptTopLevel = */true);
+        enterKeptBody();
+        try {
+            myExpressionParsing.parseStatements(/*isScriptTopLevel = */true);
+        }
+        finally {
+            exitKeptBody();
+        }
 
         checkForUnexpectedSymbols();
 
@@ -526,14 +568,16 @@ public class KotlinParsing extends AbstractKotlinParsing {
             case INTERFACE_KEYWORD_Id:
                 return parseClass(detector.isEnumDetected(), true, declarationParsingMode);
             case FUN_KEYWORD_Id:
-                return parseFunction();
+                return parseFunction(false, detector.isInlineDetected());
             case VAL_KEYWORD_Id:
             case VAR_KEYWORD_Id:
-                return parseProperty(declarationParsingMode);
+                return parseProperty(declarationParsingMode, detector.isInlineDetected(), detector.isConstDetected());
             case LPAR_Id:
             case LBRACKET_Id:
                 IElementType lookahead = lookahead(1);
-                return lookahead == VAL_KEYWORD || lookahead == VAR_KEYWORD ? parseProperty(declarationParsingMode) : null;
+                return lookahead == VAL_KEYWORD || lookahead == VAR_KEYWORD
+                       ? parseProperty(declarationParsingMode, detector.isInlineDetected(), detector.isConstDetected())
+                       : null;
             case TYPE_ALIAS_KEYWORD_Id:
                 return parseTypeAlias();
             case OBJECT_KEYWORD_Id:
@@ -972,7 +1016,13 @@ public class KotlinParsing extends AbstractKotlinParsing {
             !VAL_VAR.contains(lookahead(1)) &&
             !(WHITE_SPACE_OR_COMMENT_BIT_SET.contains(myBuilder.rawLookup(-1)) && mode.withSignificantWhitespaceBeforeArguments)
         ) {
-            myExpressionParsing.parseValueArgumentList();
+            enterKeptBody();
+            try {
+                myExpressionParsing.parseValueArgumentList();
+            }
+            finally {
+                exitKeptBody();
+            }
 
             /*
              * There are two problem cases relating to parsing of annotations on a functional type:
@@ -1233,7 +1283,12 @@ public class KotlinParsing extends AbstractKotlinParsing {
                 typeReference.done(TYPE_REFERENCE);
                 callee.done(CONSTRUCTOR_CALLEE);
 
-                myExpressionParsing.parseValueArgumentList();
+                if (canPruneInHeaderMode() && at(LPAR)) {
+                    parseCollapsedValueArgumentList();
+                }
+                else {
+                    myExpressionParsing.parseValueArgumentList();
+                }
                 delegatorSuperCall.done(SUPER_TYPE_CALL_ENTRY);
                 initializerList.done(INITIALIZER_LIST);
             }
@@ -1272,6 +1327,15 @@ public class KotlinParsing extends AbstractKotlinParsing {
         myBuilder.enableNewlines();
 
         if (expect(LBRACE, "Expecting a class body")) {
+            if (shouldCollapseDiscardedBlocks()) {
+                boolean closed = advanceBalancedBlockCheckingEof();
+                myBuilder.restoreNewlinesState();
+                body.collapse(CLASS_BODY);
+                if (!closed) {
+                    error("Missing '}");
+                }
+                return;
+            }
             parseMembers();
             expect(RBRACE, "Missing '}");
         }
@@ -1344,7 +1408,12 @@ public class KotlinParsing extends AbstractKotlinParsing {
         if (at(INIT_KEYWORD)) {
             advance(); // init
             if (at(LBRACE)) {
-                parseBlock();
+                if (canPruneInHeaderMode()) {
+                    parsePrunableBlock(/* allowLegacyContract = */ false);
+                }
+                else {
+                    parseBlock();
+                }
             }
             else {
                 mark().error("Expecting '{' after 'init'");
@@ -1394,7 +1463,12 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
             if (at(THIS_KEYWORD) || at(SUPER_KEYWORD)) {
                 parseThisOrSuper();
-                myExpressionParsing.parseValueArgumentList();
+                if (canPruneInHeaderMode() && at(LPAR)) {
+                    parseCollapsedValueArgumentList();
+                }
+                else {
+                    myExpressionParsing.parseValueArgumentList();
+                }
             }
             else {
                 error("Expecting a 'this' or 'super' constructor call");
@@ -1425,7 +1499,12 @@ public class KotlinParsing extends AbstractKotlinParsing {
         }
 
         if (at(LBRACE)) {
-            parseBlock();
+            if (canPruneInHeaderMode()) {
+                parsePrunableBlock(/* allowLegacyContract = */ true);
+            }
+            else {
+                parseBlock();
+            }
         }
     }
 
@@ -1497,6 +1576,10 @@ public class KotlinParsing extends AbstractKotlinParsing {
      *   ;
      */
     public IElementType parseProperty(DeclarationParsingMode mode) {
+        return parseProperty(mode, /* isInline = */ false, /* isConst = */ false);
+    }
+
+    private IElementType parseProperty(DeclarationParsingMode mode, boolean isInline, boolean isConst) {
         boolean isShortForm = at(VAL_KEYWORD) || at(VAR_KEYWORD);
         if (isShortForm) {
             advance();
@@ -1539,7 +1622,14 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
         parseTypeConstraintsGuarded(typeParametersDeclared);
 
-        if (!parsePropertyDelegateOrAssignment() && isNameOnTheNextLine && noTypeReference && !receiverTypeDeclared) {
+        boolean hasExplicitType = !noTypeReference;
+        boolean pruneInitializer = canPruneInHeaderMode() &&
+                                   !myHeaderModeState.keepPropertyBodies &&
+                                   mode != DeclarationParsingMode.LOCAL &&
+                                   !multiDeclaration &&
+                                   hasExplicitType &&
+                                   !isConst;
+        if (!parsePropertyDelegateOrAssignment(pruneInitializer) && isNameOnTheNextLine && noTypeReference && !receiverTypeDeclared) {
             // Do not parse property identifier on the next line if declaration is invalid
             // In most cases this identifier relates to next statement/declaration
             if (!multiDeclaration || isShortForm) {
@@ -1565,11 +1655,11 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
             if (!hasNewLineWithSemicolon) {
                 PropertyComponentKind.Collector alreadyRead = new PropertyComponentKind.Collector();
-                PropertyComponentKind propertyComponentKind = parsePropertyComponent(alreadyRead);
+                PropertyComponentKind propertyComponentKind = parsePropertyComponent(alreadyRead, hasExplicitType, isInline);
 
                 while (propertyComponentKind != null) {
                     alreadyRead.collect(propertyComponentKind);
-                    propertyComponentKind = parsePropertyComponent(alreadyRead);
+                    propertyComponentKind = parsePropertyComponent(alreadyRead, hasExplicitType, isInline);
                 }
 
                 if (!atSet(EOL_OR_SEMICOLON_RBRACE_SET)) {
@@ -1588,14 +1678,19 @@ public class KotlinParsing extends AbstractKotlinParsing {
         return multiDeclaration ? DESTRUCTURING_DECLARATION : PROPERTY;
     }
 
-    private boolean parsePropertyDelegateOrAssignment() {
+    private boolean parsePropertyDelegateOrAssignment(boolean pruneInitializer) {
         if (at(BY_KEYWORD)) {
             parsePropertyDelegate();
             return true;
         }
         else if (at(EQ)) {
             advance(); // EQ
-            myExpressionParsing.parseExpression();
+            if (pruneInitializer) {
+                parseDiscardedExpression(/* collapseTo = */ null);
+            }
+            else {
+                parseKeptExpression();
+            }
             return true;
         }
 
@@ -1611,7 +1706,7 @@ public class KotlinParsing extends AbstractKotlinParsing {
         assert _at(BY_KEYWORD);
         PsiBuilder.Marker delegate = mark();
         advance(); // BY_KEYWORD
-        myExpressionParsing.parseExpression();
+        parseKeptExpression();
         delegate.done(PROPERTY_DELEGATE);
     }
 
@@ -1720,10 +1815,15 @@ public class KotlinParsing extends AbstractKotlinParsing {
      *   ;
      */
     @Nullable
-    private PropertyComponentKind parsePropertyComponent(PropertyComponentKind.Collector notAllowedKind) {
+    private PropertyComponentKind parsePropertyComponent(
+            PropertyComponentKind.Collector notAllowedKind,
+            boolean propertyHasExplicitType,
+            boolean propertyIsInline
+    ) {
         PsiBuilder.Marker propertyComponent = mark();
 
-        parseModifierList(TokenSet.EMPTY);
+        ModifierDetector accessorDetector = new ModifierDetector();
+        parseModifierList(accessorDetector, TokenSet.EMPTY, /* localDeclaration = */ false);
 
         PropertyComponentKind propertyComponentKind;
         if (at(GET_KEYWORD)) {
@@ -1794,11 +1894,16 @@ public class KotlinParsing extends AbstractKotlinParsing {
         }
 
         if (propertyComponentKind != PropertyComponentKind.FIELD) {
-            parseFunctionContract();
-            parseFunctionBody();
+            boolean hasHeaderContract = parseFunctionContract();
+            boolean isAccessorInline = propertyIsInline || accessorDetector.isInlineDetected();
+            boolean pruneAccessorBody = canPruneInHeaderMode() &&
+                                        !myHeaderModeState.keepPropertyBodies &&
+                                        propertyHasExplicitType &&
+                                        !isAccessorInline;
+            parseFunctionBody(pruneAccessorBody, pruneAccessorBody, !hasHeaderContract);
         } else if (at(EQ)) {
             advance();
-            myExpressionParsing.parseExpression();
+            parseKeptExpression();
             consumeIf(SEMICOLON);
         }
 
@@ -1813,7 +1918,7 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
     @NotNull
     private IElementType parseFunction() {
-        return parseFunction(false);
+        return parseFunction(false, false);
     }
 
     /*
@@ -1828,6 +1933,11 @@ public class KotlinParsing extends AbstractKotlinParsing {
      */
     @Contract("false -> !null")
     IElementType parseFunction(boolean failIfIdentifierExists) {
+        return parseFunction(failIfIdentifierExists, false);
+    }
+
+    @Contract("false, _ -> !null")
+    private IElementType parseFunction(boolean failIfIdentifierExists, boolean isInline) {
         assert _at(FUN_KEYWORD);
 
         advance(); // FUN_KEYWORD
@@ -1881,7 +1991,9 @@ public class KotlinParsing extends AbstractKotlinParsing {
             error("Expecting '('");
         }
 
+        boolean hasExplicitReturnType = false;
         if (at(COLON)) {
+            hasExplicitReturnType = true;
             advance(); // COLON
 
             parseTypeRef();
@@ -1892,14 +2004,16 @@ public class KotlinParsing extends AbstractKotlinParsing {
         parseTypeConstraintsGuarded(typeParameterListOccurred);
 
         if (!functionContractOccurred) {
-            parseFunctionContract();
+            functionContractOccurred = parseFunctionContract();
         }
 
         if (at(SEMICOLON)) {
             advance(); // SEMICOLON
         }
         else if (at(EQ) || at(LBRACE)) {
-            parseFunctionBody();
+            boolean pruneBlock = canPruneInHeaderMode() && !isInline;
+            boolean pruneExpression = pruneBlock && hasExplicitReturnType;
+            parseFunctionBody(pruneBlock, pruneExpression, !functionContractOccurred);
         }
 
         return FUN;
@@ -1966,17 +2080,117 @@ public class KotlinParsing extends AbstractKotlinParsing {
      *   : "=" element
      *   ;
      */
-    private void parseFunctionBody() {
+    private void parseFunctionBody(boolean pruneBlock, boolean pruneExpression, boolean allowLegacyContract) {
         if (at(LBRACE)) {
-            parseBlock();
+            if (pruneBlock) {
+                parsePrunableBlock(allowLegacyContract);
+            }
+            else {
+                enterKeptBody();
+                try {
+                    parseBlock();
+                }
+                finally {
+                    exitKeptBody();
+                }
+            }
         }
         else if (at(EQ)) {
             advance(); // EQ
-            myExpressionParsing.parseExpression();
+            if (pruneExpression) {
+                parseDiscardedExpression(NULL);
+            }
+            else {
+                parseKeptExpression();
+            }
             consumeIf(SEMICOLON);
         }
         else {
             error("Expecting function body");
+        }
+    }
+
+    private void parseKeptExpression() {
+        enterKeptBody();
+        try {
+            myExpressionParsing.parseExpression();
+        }
+        finally {
+            exitKeptBody();
+        }
+    }
+
+    private void parseDiscardedExpression(@Nullable IElementType collapseTo) {
+        assert myHeaderModeState != null;
+        PsiBuilder.Marker marker = mark();
+        int startOffset = myBuilder.getCurrentOffset();
+        boolean oldCollapse = myHeaderModeState.collapseDiscardedExpressionBlocks;
+        myHeaderModeState.collapseDiscardedExpressionBlocks = true;
+        try {
+            myExpressionParsing.parseExpression();
+        }
+        finally {
+            myHeaderModeState.collapseDiscardedExpressionBlocks = oldCollapse;
+        }
+        if (myBuilder.getCurrentOffset() > startOffset) {
+            marker.collapse(collapseTo != null ? collapseTo : WHITE_SPACE);
+        }
+        else {
+            marker.drop();
+        }
+    }
+
+    private boolean mightStartWithLegacyContract() {
+        IElementType token = tt();
+        if (token == AT || token == CONTRACT_KEYWORD) {
+            return true;
+        }
+        if (token == IDENTIFIER) {
+            String text = myBuilder.getTokenText();
+            return "contract".equals(text) || "`contract`".equals(text) ||
+                   "kotlin".equals(text) || "`kotlin`".equals(text);
+        }
+        return false;
+    }
+
+    private void parsePrunableBlock(boolean allowLegacyContract) {
+        PsiBuilder.Marker block = mark();
+
+        myBuilder.enableNewlines();
+
+        boolean hasOpeningBrace = expect(LBRACE, "Expecting '{' to open a block");
+        if (!hasOpeningBrace) {
+            myBuilder.restoreNewlinesState();
+            block.done(BLOCK);
+            return;
+        }
+
+        if (!shouldCollapseDiscardedBlocks() && allowLegacyContract && mightStartWithLegacyContract()) {
+            enterKeptBody();
+            try {
+                myExpressionParsing.parseStatement(/* isScriptTopLevel = */ false);
+            }
+            finally {
+                exitKeptBody();
+            }
+
+            if (!at(RBRACE) && !eof()) {
+                PsiBuilder.Marker skipped = mark();
+                advanceBalancedBlockLeavingRBrace();
+                skipped.collapse(WHITE_SPACE);
+            }
+
+            expect(RBRACE, "Expecting '}'");
+            myBuilder.restoreNewlinesState();
+            block.done(BLOCK);
+        }
+        else {
+            boolean closed = advanceBalancedBlockCheckingEof();
+            myBuilder.restoreNewlinesState();
+            block.collapse(BLOCK);
+            if (!closed) {
+                error("Expecting '}'");
+            }
         }
     }
 
@@ -1995,28 +2209,29 @@ public class KotlinParsing extends AbstractKotlinParsing {
         myBuilder.enableNewlines();
 
         boolean hasOpeningBrace = expect(LBRACE, "Expecting '{' to open a block");
-        boolean canCollapse = collapse && hasOpeningBrace && isLazy;
+        boolean canCollapse = collapse && hasOpeningBrace && (isLazy || shouldCollapseDiscardedBlocks());
 
         if (canCollapse) {
-            advanceBalancedBlock();
+            boolean closed = advanceBalancedBlockCheckingEof();
+            myBuilder.restoreNewlinesState();
+            lazyBlock.collapse(BLOCK);
+            if (!closed && shouldCollapseDiscardedBlocks()) {
+                error("Expecting '}'");
+            }
         }
         else {
             myExpressionParsing.parseStatements();
             expect(RBRACE, "Expecting '}'");
-        }
-
-        myBuilder.restoreNewlinesState();
-
-        if (canCollapse) {
-            lazyBlock.collapse(BLOCK);
-        }
-        else {
+            myBuilder.restoreNewlinesState();
             lazyBlock.done(BLOCK);
         }
     }
 
     public void advanceBalancedBlock() {
+        advanceBalancedBlockCheckingEof();
+    }
 
+    boolean advanceBalancedBlockCheckingEof() {
         int braceCount = 1;
         while (!eof()) {
             if (_at(LBRACE)) {
@@ -2029,9 +2244,61 @@ public class KotlinParsing extends AbstractKotlinParsing {
             advance();
 
             if (braceCount == 0) {
-                break;
+                return true;
             }
         }
+        return false;
+    }
+
+    private boolean advanceBalancedBlockLeavingRBrace() {
+        int braceCount = 1;
+        while (!eof()) {
+            if (_at(LBRACE)) {
+                braceCount++;
+            }
+            else if (_at(RBRACE)) {
+                braceCount--;
+                if (braceCount == 0) {
+                    return true;
+                }
+            }
+
+            advance();
+        }
+        return false;
+    }
+
+    void parseCollapsedValueArgumentList() {
+        assert _at(LPAR);
+        PsiBuilder.Marker list = mark();
+        myBuilder.disableNewlines();
+        boolean closed = advanceBalancedParensCheckingEof();
+        myBuilder.restoreNewlinesState();
+        list.collapse(VALUE_ARGUMENT_LIST);
+        if (!closed) {
+            error("Expecting ')'");
+        }
+    }
+
+    boolean advanceBalancedParensCheckingEof() {
+        assert _at(LPAR);
+        advance(); // LPAR
+        int parenCount = 1;
+        while (!eof()) {
+            if (_at(LPAR)) {
+                parenCount++;
+            }
+            else if (_at(RPAR)) {
+                parenCount--;
+            }
+
+            advance();
+
+            if (parenCount == 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /*
@@ -2072,12 +2339,23 @@ public class KotlinParsing extends AbstractKotlinParsing {
         if (at(BY_KEYWORD)) {
             reference.drop();
             advance(); // BY_KEYWORD
-            createForByClause(myBuilder, isLazy).myExpressionParsing.parseExpression();
+            enterKeptBody();
+            try {
+                createForByClause(myBuilder, isLazy, myHeaderModeState).myExpressionParsing.parseExpression();
+            }
+            finally {
+                exitKeptBody();
+            }
             delegator.done(DELEGATED_SUPER_TYPE_ENTRY);
         }
         else if (at(LPAR)) {
             reference.done(CONSTRUCTOR_CALLEE);
-            myExpressionParsing.parseValueArgumentList();
+            if (canPruneInHeaderMode() && at(LPAR)) {
+                parseCollapsedValueArgumentList();
+            }
+            else {
+                myExpressionParsing.parseValueArgumentList();
+            }
             delegator.done(SUPER_TYPE_CALL_ENTRY);
         }
         else {
@@ -2185,7 +2463,13 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
     private boolean parseFunctionContract() {
         if (at(CONTRACT_KEYWORD)) {
-            myExpressionParsing.parseContractDescriptionBlock();
+            enterKeptBody();
+            try {
+                myExpressionParsing.parseContractDescriptionBlock();
+            }
+            finally {
+                exitKeptBody();
+            }
             return true;
         }
         return false;
@@ -2782,7 +3066,7 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
         if (at(EQ)) {
             advance(); // EQ
-            myExpressionParsing.parseExpression();
+            parseKeptExpression();
         }
 
         return noErrors;
@@ -2790,12 +3074,24 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
     @Override
     protected KotlinParsing create(SemanticWhitespaceAwarePsiBuilder builder) {
-        return createForTopLevel(builder);
+        return new KotlinParsing(builder, true, isLazy, myHeaderModeState);
+    }
+
+    /*package*/ static final class HeaderModeState {
+        final boolean keepPropertyBodies;
+        int keepBodyDepth = 0;
+        boolean collapseDiscardedExpressionBlocks = false;
+
+        HeaderModeState(boolean keepPropertyBodies) {
+            this.keepPropertyBodies = keepPropertyBodies;
+        }
     }
 
     /*package*/ static class ModifierDetector implements Consumer<IElementType> {
         private boolean enumDetected = false;
         private boolean companionDetected = false;
+        private boolean inlineDetected = false;
+        private boolean constDetected = false;
 
         @Override
         public void consume(IElementType item) {
@@ -2805,6 +3101,12 @@ public class KotlinParsing extends AbstractKotlinParsing {
             else if (item == KtTokens.COMPANION_KEYWORD) {
                 companionDetected = true;
             }
+            else if (item == KtTokens.INLINE_KEYWORD) {
+                inlineDetected = true;
+            }
+            else if (item == KtTokens.CONST_KEYWORD) {
+                constDetected = true;
+            }
         }
 
         public boolean isEnumDetected() {
@@ -2813,6 +3115,14 @@ public class KotlinParsing extends AbstractKotlinParsing {
 
         public boolean isCompanionDetected() {
             return companionDetected;
+        }
+
+        public boolean isInlineDetected() {
+            return inlineDetected;
+        }
+
+        public boolean isConstDetected() {
+            return constDetected;
         }
     }
 

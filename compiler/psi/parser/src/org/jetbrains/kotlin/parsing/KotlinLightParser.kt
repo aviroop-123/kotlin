@@ -19,15 +19,27 @@ object KotlinLightParser {
         code: CharSequence,
         isScript: Boolean,
         errorListener: LightTreeParsingErrorListener?,
+        headerMode: Boolean = false,
+        keepPropertyBodies: Boolean = false,
     ): FlyweightCapableTreeStructure<LighterASTNode> {
         val builder = PsiBuilderFactory.getInstance().createBuilder(KotlinParserDefinition(), KotlinLexer(), code)
-        return parse(builder, isScript).also {
+        return parse(builder, isScript, headerMode, keepPropertyBodies).also {
             if (errorListener != null) checkOrReportSyntaxErrors(it.root, it, errorListener)
         }
     }
 
-    fun parse(builder: PsiBuilder, isScript: Boolean): FlyweightCapableTreeStructure<LighterASTNode> {
-        val ktParsing = KotlinParsing.createForTopLevelNonLazy(SemanticWhitespaceAwarePsiBuilderImpl(builder))
+    fun parse(
+        builder: PsiBuilder,
+        isScript: Boolean,
+        headerMode: Boolean = false,
+        keepPropertyBodies: Boolean = false,
+    ): FlyweightCapableTreeStructure<LighterASTNode> {
+        val semanticBuilder = SemanticWhitespaceAwarePsiBuilderImpl(builder)
+        val ktParsing = if (headerMode) {
+            KotlinParsing.createForTopLevelHeaderMode(semanticBuilder, keepPropertyBodies)
+        } else {
+            KotlinParsing.createForTopLevelNonLazy(semanticBuilder)
+        }
         if (isScript) {
             ktParsing.parseScript()
         } else {

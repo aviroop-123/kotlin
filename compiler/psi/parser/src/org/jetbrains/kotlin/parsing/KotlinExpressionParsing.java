@@ -406,14 +406,26 @@ public class KotlinExpressionParsing extends AbstractKotlinParsing {
             // do nothing
         }
         else if (at(LPAR)) {
-            parseValueArgumentList();
+            if (myKotlinParsing.shouldCollapseDiscardedBlocks()) {
+                myKotlinParsing.parseCollapsedValueArgumentList();
+            }
+            else {
+                parseValueArgumentList();
+            }
             parseCallWithClosure();
         }
         else if (at(LT)) {
             PsiBuilder.Marker typeArgumentList = mark();
             if (myKotlinParsing.tryParseTypeArgumentList(TYPE_ARGUMENT_LIST_STOPPERS)) {
                 typeArgumentList.done(TYPE_ARGUMENT_LIST);
-                if (!myBuilder.newlineBeforeCurrentToken() && at(LPAR)) parseValueArgumentList();
+                if (!myBuilder.newlineBeforeCurrentToken() && at(LPAR)) {
+                    if (myKotlinParsing.shouldCollapseDiscardedBlocks()) {
+                        myKotlinParsing.parseCollapsedValueArgumentList();
+                    }
+                    else {
+                        parseValueArgumentList();
+                    }
+                }
                 parseCallWithClosure();
             }
             else {
@@ -780,28 +792,44 @@ public class KotlinExpressionParsing extends AbstractKotlinParsing {
         // Parse condition
         myBuilder.disableNewlines();
         if (at(LPAR)) {
-            advanceAt(LPAR);
-
-            PsiBuilder.Marker atWhenStart = mark();
-            myKotlinParsing.parseAnnotationsList(EQ_RPAR_SET);
-            if (at(VAL_KEYWORD) || at(VAR_KEYWORD)) {
-                IElementType declType = myKotlinParsing.parseProperty(KotlinParsing.DeclarationParsingMode.LOCAL);
-
-                atWhenStart.done(declType);
-                atWhenStart.setCustomEdgeTokenBinders(PrecedingDocCommentsBinder.INSTANCE, TrailingCommentsBinder.INSTANCE);
+            if (myKotlinParsing.shouldCollapseDiscardedBlocks()) {
+                if (!myKotlinParsing.advanceBalancedParensCheckingEof()) {
+                    error("Expecting ')'");
+                }
             }
             else {
-                atWhenStart.rollbackTo();
-                parseExpression();
-            }
+                advanceAt(LPAR);
 
-            expect(RPAR, "Expecting ')'");
+                PsiBuilder.Marker atWhenStart = mark();
+                myKotlinParsing.parseAnnotationsList(EQ_RPAR_SET);
+                if (at(VAL_KEYWORD) || at(VAR_KEYWORD)) {
+                    IElementType declType = myKotlinParsing.parseProperty(KotlinParsing.DeclarationParsingMode.LOCAL);
+
+                    atWhenStart.done(declType);
+                    atWhenStart.setCustomEdgeTokenBinders(PrecedingDocCommentsBinder.INSTANCE, TrailingCommentsBinder.INSTANCE);
+                }
+                else {
+                    atWhenStart.rollbackTo();
+                    parseExpression();
+                }
+
+                expect(RPAR, "Expecting ')'");
+            }
         }
         myBuilder.restoreNewlinesState();
 
         // Parse when block
         myBuilder.enableNewlines();
         if (expect(LBRACE, "Expecting '{'")) {
+            if (myKotlinParsing.shouldCollapseDiscardedBlocks()) {
+                boolean closed = myKotlinParsing.advanceBalancedBlockCheckingEof();
+                myBuilder.restoreNewlinesState();
+                when.collapse(WHEN);
+                if (!closed) {
+                    error("Expecting '}'");
+                }
+                return;
+            }
             while (!eof() && !at(RBRACE)) {
                 parseWhenEntry();
             }
@@ -1102,6 +1130,17 @@ public class KotlinExpressionParsing extends AbstractKotlinParsing {
         myBuilder.enableNewlines();
         advance(); // LBRACE
 
+        if (collapse && myKotlinParsing.shouldCollapseDiscardedBlocks()) {
+            boolean closed = myKotlinParsing.advanceBalancedBlockCheckingEof();
+            literal.drop();
+            literalExpression.collapse(preferBlock ? BLOCK : LAMBDA_EXPRESSION);
+            myBuilder.restoreNewlinesState();
+            if (!closed) {
+                error("Expecting '}'");
+            }
+            return;
+        }
+
         boolean paramsFound = false;
 
         IElementType token = tt();
@@ -1284,7 +1323,7 @@ public class KotlinExpressionParsing extends AbstractKotlinParsing {
      *  : blockLevelExpression
      *  ;
      */
-    private void parseStatement(boolean isScriptTopLevel) {
+    void parseStatement(boolean isScriptTopLevel) {
         if (!parseLocalDeclaration(/* rollbackIfDefinitelyNotExpression = */false, /* isScriptTopLevel = */ isScriptTopLevel)) {
             if (!atSet(EXPRESSION_FIRST)) {
                 errorAndAdvance("Expecting a statement");
